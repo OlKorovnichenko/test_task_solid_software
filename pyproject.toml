@@ -1,0 +1,47 @@
+[build-system]
+requires = ["poetry-core>=2.0,<3"]
+build-backend = "poetry.core.masonry.api"
+
+[project]
+name = "solidsoft-payments"
+version = "0.1.0"
+description = "Cart payments with Flask, SQLAlchemy, and PostgreSQL"
+requires-python = ">=3.12,<4"
+dependencies = [
+    "alembic>=1.16,<2",
+    "flask>=3.1,<4",
+    "gunicorn>=23,<24",
+    "pydantic>=2,<3",
+    "pydantic-settings>=2,<3",
+    "psycopg[binary]>=3.2,<4",
+    "punq>=0.9,<1",
+    "sqlalchemy>=2.0,<2.1",
+]
+
+[tool.poetry]
+packages = [{ include = "app" }]
+include = [{ path = "migrations/**", format = ["sdist", "wheel"] }]
+
+[tool.poetry.group.dev.dependencies]
+mypy = ">=1.15,<3"
+pre-commit = ">=4,<5"
+pytest = ">=8,<10"
+pytest-cov = ">=6,<8"
+ruff = ">=0.11,<1"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "C4"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["app", "migrations", "tests"]
+plugins = ["pydantic.mypy"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers"

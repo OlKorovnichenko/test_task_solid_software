@@ -1,0 +1,62 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: payments
+      POSTGRES_USER: payments
+      POSTGRES_PASSWORD: payments
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - payments-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U payments -d payments"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+  migrate:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+psycopg://payments:payments@db:5432/payments
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+  app:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+psycopg://payments:payments@db:5432/payments
+      SECRET_KEY: ${SECRET_KEY:-}
+      MOCK_TOTALS_JSON: ${MOCK_TOTALS_JSON:-}
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-0}
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  test-db:
+    image: postgres:17-alpine
+    profiles: [test]
+    environment:
+      POSTGRES_DB: payments_test
+      POSTGRES_USER: payments
+      POSTGRES_PASSWORD: payments
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U payments -d payments_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+  tests:
+    profiles: [test]
+    build:
+      context: .
+      target: tests
+    environment:
+      TEST_DATABASE_URL: postgresql+psycopg://payments:payments@test-db:5432/payments_test
+    depends_on:
+      test-db:
+        condition: service_healthy
+volumes:
+  payments-data:
