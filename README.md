@@ -1,30 +1,44 @@
 # Cart payments
 
-## Run
+## Run the project
 
-With Docker Compose, run `cp .env.example .env` and set `SECRET_KEY` to a random secret of at least 32 characters. Start the API and optionally load the demo cart.
+With Docker Compose, create `.env`, start the app, and seed the demo cart.
 
 ```bash
+cp .env.example .env
+sed -i "s/^SECRET_KEY=$/SECRET_KEY=$(openssl rand -hex 32)/" .env
 docker compose up --build -d
 docker compose exec -T db psql -U payments -d payments -v ON_ERROR_STOP=1 < scripts/seed.sql
 ```
 
-Migrations run on startup. `POST http://localhost:8000/carts/<cart_id>/payments` takes an empty body, an `Idempotency-Key` header, and a signed Flask session with `user_id`.
+For a local run, use Python 3.12, Poetry, and PostgreSQL 17. Copy `.env.example` to `.env`, set a random `SECRET_KEY` of at least 32 characters, and set `DATABASE_URL` to your local database.
 
-## Tests
+```bash
+poetry env use 3.12
+poetry install --with dev
+set -a
+. ./.env
+set +a
+poetry run alembic upgrade head
+psql "${DATABASE_URL/postgresql+psycopg:/postgresql:}" -v ON_ERROR_STOP=1 -f scripts/seed.sql
+poetry run flask --app app.main run --port 8000
+```
+
+The app listens on `http://localhost:8000`.
+
+## Run tests
+
+With Docker Compose, run the tests against a separate PostgreSQL instance.
 
 ```bash
 docker compose --profile test run --build --rm tests
 ```
 
-Runs tests with coverage and a separate PostgreSQL database.
-
-## Migrations
+For local tests, set `TEST_DATABASE_URL` in `.env` to a disposable PostgreSQL database whose name ends in `_test`.
 
 ```bash
-docker compose exec app alembic upgrade head
-docker compose exec app alembic downgrade -1
-docker compose exec app alembic upgrade 001:head --sql
+set -a
+. ./.env
+set +a
+poetry run pytest
 ```
-
-For an existing shop schema, run `alembic stamp 001` before upgrading.

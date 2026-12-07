@@ -3,7 +3,7 @@ from uuid import UUID
 
 import pytest
 from sqlalchemy import Engine, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import Payment
@@ -29,8 +29,10 @@ def create_payment(
     )
 
 
-def test_reservation_is_stored_and_found_by_user_and_key(repository: PaymentRepository) -> None:
-    with repository.transaction():
+def test_reservation_is_stored_and_found_by_user_and_key(
+    repository: PaymentRepository, session: Session
+) -> None:
+    with session.begin():
         payment = create_payment(repository)
 
     assert payment is not None
@@ -41,8 +43,10 @@ def test_reservation_is_stored_and_found_by_user_and_key(repository: PaymentRepo
     assert repository.find_by_key(BOB, "checkout") is None
 
 
-def test_database_disallows_two_open_payments_per_cart(repository: PaymentRepository) -> None:
-    with repository.transaction():
+def test_database_disallows_two_open_payments_per_cart(
+    repository: PaymentRepository, session: Session
+) -> None:
+    with session.begin():
         assert create_payment(repository) is not None
         assert create_payment(repository, "second-key") is None
 
@@ -50,7 +54,7 @@ def test_database_disallows_two_open_payments_per_cart(repository: PaymentReposi
 def test_key_cannot_be_reused_across_carts_for_the_same_user(
     repository: PaymentRepository, session: Session
 ) -> None:
-    with repository.transaction():
+    with session.begin():
         another_cart = session.execute(
             text("INSERT INTO carts (user_id) VALUES (:owner) RETURNING id"), {"owner": ALICE}
         ).scalar_one()
@@ -61,7 +65,7 @@ def test_key_cannot_be_reused_across_carts_for_the_same_user(
 def test_same_key_can_be_used_by_different_users(
     repository: PaymentRepository, session: Session
 ) -> None:
-    with repository.transaction():
+    with session.begin():
         bob_cart = session.execute(
             text("INSERT INTO carts (user_id) VALUES (:owner) RETURNING id"), {"owner": BOB}
         ).scalar_one()
@@ -98,9 +102,13 @@ def test_same_key_can_be_used_by_different_users(
     ],
 )
 def test_only_pending_attempt_allows_outcome_update(
-    repository: PaymentRepository, status: str, reference: str | None, failure_code: str | None
+    repository: PaymentRepository,
+    session: Session,
+    status: str,
+    reference: str | None,
+    failure_code: str | None,
 ) -> None:
-    with repository.transaction():
+    with session.begin():
         payment = create_payment(repository)
         assert payment is not None
         finalized = repository.record_outcome(
@@ -128,18 +136,24 @@ def test_only_pending_attempt_allows_outcome_update(
         ("succeeded", None, None),
         ("succeeded", "", None),
         ("failed", None, None),
+        ("failed", None, ""),
+        ("failed", None, " \t\n"),
         ("failed", "unexpected-ref", "card_declined"),
     ],
 )
 def test_database_rejects_invalid_outcome_without_changing_attempt(
-    repository: PaymentRepository, status: str, reference: str | None, failure_code: str | None
+    repository: PaymentRepository,
+    session: Session,
+    status: str,
+    reference: str | None,
+    failure_code: str | None,
 ) -> None:
-    with repository.transaction():
+    with session.begin():
         payment = create_payment(repository)
         assert payment is not None
         payment_id = payment.id
 
-    with pytest.raises(IntegrityError, match="ck_payments_outcome"), repository.transaction():
+    with pytest.raises(IntegrityError, match="ck_payments_outcome"), session.begin():
         repository.record_outcome(
             payment_id, status=status, provider_reference=reference, failure_code=failure_code
         )
@@ -147,29 +161,45 @@ def test_database_rejects_invalid_outcome_without_changing_attempt(
     assert repository.get(payment_id).status == "pending"
 
 
-def test_get_refreshes_an_attempt_finalized_by_another_session(
-    repository: PaymentRepository, engine: Engine
+@pytest.mark.parametrize("amount", ["NaN", "Infinity", "-Infinity", "10000000000", "0"])
+def test_database_rejects_invalid_amounts(
+    repository: PaymentRepository, session: Session, amount: str
 ) -> None:
-    with repository.transaction():
+    with pytest.raises((IntegrityError, DataError)) as error, session.begin():
+        repository.create(
+            user_id=ALICE,
+            cart_id=CART,
+            method_id=METHOD,
+            key="checkout",
+            amount=Decimal(amount),
+            currency="USD",
+        )
+    assert getattr(error.value.orig, "sqlstate", None) in {"23514", "22003"}
+
+
+def test_get_refreshes_an_attempt_finalized_by_another_session(
+    repository: PaymentRepository, session: Session, engine: Engine
+) -> None:
+    with session.begin():
         pending = create_payment(repository)
         assert pending is not None
 
     with Session(engine) as other_session:
         other_repository = PaymentRepository(other_session)
-        with other_repository.transaction():
+        with other_session.begin():
             other_repository.record_outcome(
                 pending.id, status="succeeded", provider_reference="charged", failure_code=None
             )
 
-    with repository.transaction():
+    with session.begin():
         assert pending.status == "pending"
         assert repository.get(pending.id).status == "succeeded"
 
 
 def test_repository_transaction_rolls_back_failed_reservation(
-    repository: PaymentRepository,
+    repository: PaymentRepository, session: Session
 ) -> None:
-    with pytest.raises(RuntimeError, match="simulated failure"), repository.transaction():
+    with pytest.raises(RuntimeError, match="simulated failure"), session.begin():
         assert create_payment(repository) is not None
         raise RuntimeError("simulated failure")
 

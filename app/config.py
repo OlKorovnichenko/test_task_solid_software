@@ -11,4 +11,4 @@ class DatabaseSettings(BaseSettings):
 class Settings(DatabaseSettings):
     secret_key: SecretStr = Field(min_length=32)
     mock_totals_json: str | None = None
-    session_cookie_secure: bool = False
+    session_cookie_secure: bool = True

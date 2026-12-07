@@ -24,5 +24,7 @@ jobs:
       - run: pip install poetry==2.5.1
       - run: poetry check --lock
       - run: poetry install --with dev
-      - run: poetry run pre-commit run --all-files
+      - run: poetry run ruff check
+      - run: poetry run ruff format --check
+      - run: poetry run mypy
       - run: poetry run pytest --cov=app --cov-branch --cov-report=term-missing

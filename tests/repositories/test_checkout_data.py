@@ -35,23 +35,23 @@ def test_cart_queries_are_scoped_to_the_owner_and_cart(session: Session) -> None
 def test_checking_out_cart_updates_the_timestamp(session: Session) -> None:
     repository = CartRepository(session)
     previous_update = datetime(2000, 1, 1, tzinfo=UTC)
-    with repository.transaction():
+    with session.begin():
         session.execute(
             text("UPDATE carts SET updated_at = :timestamp"), {"timestamp": previous_update}
         )
-        repository.mark_checked_out(CART)
+        assert repository.mark_checked_out(CART)
+        assert not repository.mark_checked_out(CART)
 
     cart = repository.find_owned(CART, ALICE)
 
     assert cart is not None
     assert cart.status == "checked_out"
-    assert cart.updated_at is not None
     assert cart.updated_at > previous_update
 
 
 def test_saved_methods_are_filtered_by_owner_and_default(session: Session) -> None:
     repository = PaymentMethodRepository(session)
-    with repository.transaction():
+    with session.begin():
         session.execute(
             text(
                 """
@@ -71,7 +71,7 @@ def test_saved_methods_are_filtered_by_owner_and_default(session: Session) -> No
 
 def test_returned_defaults_are_limited_to_detect_ambiguity(session: Session) -> None:
     repository = PaymentMethodRepository(session)
-    with repository.transaction():
+    with session.begin():
         session.execute(
             text(
                 """

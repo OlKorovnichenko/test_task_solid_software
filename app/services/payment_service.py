@@ -1,19 +1,11 @@
-import json
-import re
+import logging
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from uuid import UUID
 
-from werkzeug.exceptions import (
-    BadRequest,
-    Conflict,
-    HTTPException,
-    NotFound,
-    ServiceUnavailable,
-    Unauthorized,
-)
-from werkzeug.wrappers import Response
+from sqlalchemy.exc import SQLAlchemyError
 
-from app.models import Cart, Payment
+from app.models import Payment
 from app.repositories.base import (
     BaseCartRepository,
     BasePaymentMethodRepository,
@@ -21,12 +13,52 @@ from app.repositories.base import (
     BaseUserRepository,
 )
 from app.schemas.payment import PaymentReceipt
-from app.services.base import BasePaymentService
 from app.services.cart_total import Quote
-from app.services.payment_provider import ChargeCard
+from app.services.errors import (
+    CartNotFoundError,
+    PaymentConflictError,
+    PaymentDeclinedError,
+    PaymentUnavailableError,
+    UnknownUserError,
+)
+from app.services.payment_provider import (
+    ChargeCard,
+    ChargeDeclined,
+    ChargeOutcome,
+    ChargeSucceeded,
+    ProviderUnavailableError,
+)
+
+logger = logging.getLogger(__name__)
 
 
-class PaymentService(BasePaymentService):
+def _log_payment(
+    level: int,
+    event: str,
+    *,
+    user_id: UUID,
+    cart_id: UUID,
+    payment: Payment | None = None,
+) -> None:
+    context = {
+        "payment_id": str(payment.id) if payment is not None else None,
+        "cart_id": str(cart_id),
+        "user_id": str(user_id),
+        "status": payment.status if payment is not None else None,
+    }
+    logger.log(
+        level,
+        "%s payment_id=%s cart_id=%s user_id=%s status=%s",
+        event,
+        context["payment_id"],
+        context["cart_id"],
+        context["user_id"],
+        context["status"],
+        extra=context,
+    )
+
+
+class PaymentService:
     def __init__(
         self,
         payments: BasePaymentRepository,
@@ -35,6 +67,9 @@ class PaymentService(BasePaymentService):
         users: BaseUserRepository,
         quote_for: Callable[[UUID], Quote | None],
         charge_card: ChargeCard,
+        *,
+        transaction: Callable[[], AbstractContextManager[object]],
+        try_payment_lock: Callable[[UUID], AbstractContextManager[bool]],
     ) -> None:
         self._payments = payments
         self._carts = carts
@@ -42,123 +77,201 @@ class PaymentService(BasePaymentService):
         self._users = users
         self._quote_for = quote_for
         self._charge_card = charge_card
+        self._transaction = transaction
+        self._try_payment_lock = try_payment_lock
 
-    def pay(self, identity: object, cart_id: UUID, key: str, body: bytes) -> PaymentReceipt:
-        user_id = self._parse_user_id(identity)
-        if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", key) is None:
-            raise BadRequest(
-                description=(
-                    "Idempotency-Key must contain 1-128 ASCII letters, digits, "
-                    "underscores or hyphens."
-                )
-            )
-        if body:
-            raise BadRequest(description="This endpoint does not accept a body.")
-
-        payment = self._reserve(user_id, cart_id, key)
-        if payment.status == "pending":
-            payment = self._charge(payment)
-        if payment.status == "failed":
-            raise HTTPException(
-                response=Response(
-                    json.dumps({"detail": "The card was declined. Use a new key to try again."}),
-                    status=402,
-                    mimetype="application/json",
-                )
-            )
-        return PaymentReceipt.model_validate(payment)
-
-    @staticmethod
-    def _parse_user_id(identity: object) -> UUID:
-        if not isinstance(identity, str):
-            raise Unauthorized(description="An authenticated session is required.")
+    def pay(self, user_id: UUID, cart_id: UUID, key: str) -> PaymentReceipt:
+        payment = None
         try:
-            return UUID(identity)
-        except ValueError as exc:
-            raise Unauthorized(description="The session contains an invalid user ID.") from exc
+            payment = self._reserve(user_id, cart_id, key)
+            if payment.status == "pending":
+                payment = self._charge(payment)
+        except SQLAlchemyError:
+            _log_payment(
+                logging.ERROR,
+                "Payment database operation failed",
+                user_id=user_id,
+                cart_id=cart_id,
+                payment=payment,
+            )
+            raise
+
+        receipt = PaymentReceipt.model_validate(payment)
+        if payment.status == "failed":
+            raise PaymentDeclinedError(receipt)
+        return receipt
 
     def _reserve(self, user_id: UUID, cart_id: UUID, key: str) -> Payment:
-        with self._payments.transaction():
-            if self._users.get(user_id) is None:
-                raise Unauthorized(description="The authenticated user does not exist.")
+        with self._transaction():
+            checkout = self._check_checkout(user_id, cart_id, key)
+        if isinstance(checkout, Payment):
+            return checkout
 
-            cart = self._carts.find_owned(cart_id, user_id)
-            if cart is None:
-                raise NotFound(description="The cart was not found.")
+        quote = self._get_quote(user_id, cart_id)
 
-            payment = self._payments.find_by_key(user_id, key)
-            if payment is None:
-                payment = self._create_payment(cart, key)
-                if payment is not None:
-                    return payment
-                payment = self._payments.find_by_key(user_id, key)
-
-            if payment is None:
-                raise Conflict(
-                    description="A payment already exists. Retry its original idempotency key."
-                )
-            if payment.cart_id != cart_id:
-                raise Conflict(
-                    description="This idempotency key was already used for another cart."
-                )
-            return payment
-
-    def _create_payment(self, cart: Cart, key: str) -> Payment | None:
-        if cart.status != "active":
-            raise Conflict(description="The cart is not active.")
-        if not self._carts.has_items(cart.id):
-            raise Conflict(description="The cart is empty.")
-        method_ids = self._payment_methods.find_default_ids(cart.user_id)
-        if len(method_ids) != 1:
-            raise Conflict(description="Exactly one default payment method is required.")
-        quote = self._quote_for(cart.id)
-        if quote is None:
-            raise ServiceUnavailable(
-                description="No payment quote is available for this cart.", retry_after=1
+        with self._transaction():
+            checkout = self._check_checkout(user_id, cart_id, key, lock=True)
+            if isinstance(checkout, Payment):
+                return checkout
+            payment = self._payments.create(
+                user_id=user_id,
+                cart_id=cart_id,
+                method_id=checkout,
+                key=key,
+                amount=quote.amount,
+                currency=quote.currency,
             )
-        if not quote.is_valid():
-            raise ServiceUnavailable(
-                description="The total service returned an invalid quote.", retry_after=1
-            )
-        return self._payments.create(
-            user_id=cart.user_id,
-            cart_id=cart.id,
-            method_id=method_ids[0],
-            key=key,
-            amount=quote.amount,
-            currency=quote.currency,
+            if payment is None:
+                existing = self._find_attempt(user_id, cart_id, key)
+                if existing is not None:
+                    return existing
+                raise PaymentConflictError(
+                    "A payment already exists. Retry its original idempotency key."
+                )
+        _log_payment(
+            logging.INFO, "Payment reserved", user_id=user_id, cart_id=cart_id, payment=payment
         )
+        return payment
+
+    def _check_checkout(
+        self, user_id: UUID, cart_id: UUID, key: str, *, lock: bool = False
+    ) -> Payment | UUID:
+        if self._users.get(user_id) is None:
+            raise UnknownUserError("The authenticated user does not exist.")
+        cart = self._carts.find_owned(cart_id, user_id, lock=lock)
+        if cart is None:
+            raise CartNotFoundError("The cart was not found.")
+
+        payment = self._find_attempt(user_id, cart_id, key)
+        if payment is not None:
+            return payment
+        if cart.status != "active":
+            raise PaymentConflictError("The cart is not active.")
+        if self._payments.has_open_or_paid(cart_id):
+            raise PaymentConflictError(
+                "A payment already exists. Retry its original idempotency key."
+            )
+        if not self._carts.has_items(cart_id, lock=lock):
+            raise PaymentConflictError("The cart is empty.")
+        methods = self._payment_methods.find_default_ids(user_id)
+        if len(methods) != 1:
+            raise PaymentConflictError("Exactly one default payment method is required.")
+        self._get_token(methods[0])
+        return methods[0]
+
+    def _find_attempt(self, user_id: UUID, cart_id: UUID, key: str) -> Payment | None:
+        payment = self._payments.find_by_key(user_id, key)
+        if payment is not None and payment.cart_id != cart_id:
+            raise PaymentConflictError("This idempotency key was already used for another cart.")
+        return payment
+
+    def _get_quote(self, user_id: UUID, cart_id: UUID) -> Quote:
+        try:
+            quote = self._quote_for(cart_id)
+        except OSError as exc:
+            _log_payment(
+                logging.WARNING, "Total service unavailable", user_id=user_id, cart_id=cart_id
+            )
+            raise PaymentUnavailableError(
+                "The total service is unavailable. Retry the same key."
+            ) from exc
+        if quote is None or not quote.is_valid():
+            _log_payment(
+                logging.WARNING,
+                "Total service returned no usable quote",
+                user_id=user_id,
+                cart_id=cart_id,
+            )
+            if quote is None:
+                raise PaymentUnavailableError("No payment quote is available for this cart.")
+            raise PaymentUnavailableError("The total service returned an invalid quote.")
+        return quote
+
+    def _get_token(self, method_id: UUID) -> str:
+        token = self._payment_methods.get_token(method_id)
+        if not token.strip():
+            raise PaymentConflictError("The saved payment method has an invalid provider token.")
+        return token
 
     def _charge(self, payment: Payment) -> Payment:
-        with self._payments.transaction():
-            token = self._payment_methods.get_token(payment.payment_method_id)
+        with self._try_payment_lock(payment.id) as acquired:
+            if not acquired:
+                raise PaymentConflictError(
+                    "Payment is currently in progress. Retry shortly with the same key."
+                )
+            with self._transaction():
+                payment = self._payments.get(payment.id)
+                if payment.status != "pending":
+                    return payment
+                token = self._get_token(payment.payment_method_id)
+            outcome = self._get_charge_outcome(payment, token)
+            return self._record_outcome(payment, outcome)
 
-        quote = Quote(payment.amount, payment.currency)
+    def _get_charge_outcome(self, payment: Payment, token: str) -> ChargeOutcome:
         try:
-            reference = self._charge_card(token, quote, payment.id)
-        except TimeoutError as exc:
-            raise ServiceUnavailable(
-                description="Payment provider is unavailable. Retry the same key.", retry_after=1
+            outcome = self._charge_card(token, Quote(payment.amount, payment.currency), payment.id)
+        except (OSError, ProviderUnavailableError) as exc:
+            _log_payment(
+                logging.WARNING,
+                "Payment provider unavailable",
+                user_id=payment.user_id,
+                cart_id=payment.cart_id,
+                payment=payment,
+            )
+            raise PaymentUnavailableError(
+                "Payment provider is unavailable. Retry the same key."
             ) from exc
 
-        if reference is not None and not reference.strip():
-            raise ServiceUnavailable(
-                description="The payment provider returned no reference. Retry the same key.",
-                retry_after=1,
-            )
-        return self._record_outcome(payment, reference)
+        if isinstance(outcome, ChargeSucceeded) and isinstance(outcome.reference, str):
+            reference = outcome.reference.strip()
+            if reference:
+                return ChargeSucceeded(reference)
+        if isinstance(outcome, ChargeDeclined) and isinstance(outcome.code, str):
+            code = outcome.code.strip()
+            if code:
+                return ChargeDeclined(code)
+        _log_payment(
+            logging.WARNING,
+            "Payment provider returned an invalid outcome",
+            user_id=payment.user_id,
+            cart_id=payment.cart_id,
+            payment=payment,
+        )
+        raise PaymentUnavailableError(
+            "The payment provider returned an invalid outcome. Retry the same key."
+        )
 
-    def _record_outcome(self, payment: Payment, reference: str | None) -> Payment:
-        declined = reference is None
-        with self._payments.transaction():
+    def _record_outcome(self, payment: Payment, outcome: ChargeOutcome) -> Payment:
+        if isinstance(outcome, ChargeDeclined):
+            status, reference, failure_code = "failed", None, outcome.code
+        else:
+            status, reference, failure_code = "succeeded", outcome.reference, None
+        with self._transaction():
             result = self._payments.record_outcome(
                 payment.id,
-                status="failed" if declined else "succeeded",
+                status=status,
                 provider_reference=reference,
-                failure_code="card_declined" if declined else None,
+                failure_code=failure_code,
             )
             if result is None:
                 return self._payments.get(payment.id)
-            if not declined:
-                self._carts.mark_checked_out(payment.cart_id)
-            return result
+            needs_reconciliation = status == "succeeded" and not self._carts.mark_checked_out(
+                payment.cart_id
+            )
+
+        _log_payment(
+            logging.INFO,
+            "Payment declined" if status == "failed" else "Payment succeeded",
+            user_id=result.user_id,
+            cart_id=result.cart_id,
+            payment=result,
+        )
+        if needs_reconciliation:
+            _log_payment(
+                logging.CRITICAL,
+                "Payment succeeded for an inactive cart. Reconciliation required",
+                user_id=result.user_id,
+                cart_id=result.cart_id,
+                payment=result,
+            )
+        return result

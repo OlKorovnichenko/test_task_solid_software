@@ -1,18 +1,18 @@
+import logging
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
-from threading import Barrier
+from threading import Event
 from uuid import UUID
 
 import pytest
 from flask import Flask
 from sqlalchemy import Engine
-from werkzeug.test import TestResponse
 
 from app.config import Settings
 from app.main import create_app
 from app.services.cart_total import Quote
-from app.services.payment_provider import ChargeCard, charge_card
+from app.services.payment_provider import ChargeCard, ChargeOutcome, ChargeSucceeded, charge_card
 from tests.api.helpers import post
 from tests.helpers import CART, execute, scalar
 
@@ -53,7 +53,15 @@ def test_decline_is_recorded_and_allows_a_new_attempt(app: Flask, engine: Engine
     execute(engine, "UPDATE user_payment_methods SET provider_token = 'tok_test_declined'")
     first = post(app)
     assert first.status_code == 402
-    assert first.get_json() == {"detail": "The card was declined. Use a new key to try again."}
+    assert first.get_json() == {
+        "id": str(scalar(engine, "SELECT id FROM payments")),
+        "cart_id": str(CART),
+        "amount": "70.00",
+        "currency": "USD",
+        "status": "failed",
+        "failure_code": "card_declined",
+        "detail": "The card was declined. Use a new key to try again.",
+    }
     assert post(app).get_json() == first.get_json()
     assert scalar(engine, "SELECT status FROM payments") == "failed"
     assert scalar(engine, "SELECT failure_code FROM payments") == "card_declined"
@@ -88,11 +96,11 @@ def test_unknown_outcome_reuses_original_charge_inputs(
 ) -> None:
     attempts: list[tuple[str, Quote, UUID]] = []
 
-    def charge(token: str, quote: Quote, key: UUID) -> str:
+    def charge(token: str, quote: Quote, key: UUID) -> ChargeSucceeded:
         attempts.append((token, quote, key))
         if len(attempts) == 1:
-            raise TimeoutError
-        return f"recovered_{key}"
+            raise ConnectionError
+        return ChargeSucceeded(f" recovered_{key} ")
 
     app = build_app(charge)
     assert post(app).status_code == 503
@@ -104,6 +112,9 @@ def test_unknown_outcome_reuses_original_charge_inputs(
     result = post(app)
     assert result.status_code == 201
     assert result.get_json()["amount"] == "70.00"
+    assert scalar(engine, "SELECT provider_reference FROM payments") == (
+        f"recovered_{result.get_json()['id']}"
+    )
     assert (
         attempts
         == [("tok_test_alice_visa", Quote(Decimal("70.00"), "USD"), UUID(result.get_json()["id"]))]
@@ -119,43 +130,107 @@ def test_mock_provider_unavailable(app: Flask, engine: Engine) -> None:
     assert scalar(engine, "SELECT status FROM payments") == "pending"
 
 
+@pytest.mark.parametrize(
+    "change", ["UPDATE carts SET status = 'abandoned'", "DELETE FROM cart_items"]
+)
+def test_checkout_rechecks_cart_after_requesting_quote(
+    settings: Settings, engine: Engine, change: str
+) -> None:
+    def quote_for(cart_id: UUID) -> Quote:
+        execute(engine, change)
+        return Quote(Decimal("70.00"), "USD")
+
+    app = create_app(settings, quote_for=quote_for)
+    try:
+        assert post(app).status_code == 409
+        assert scalar(engine, "SELECT count(*) FROM payments") == 0
+    finally:
+        app.extensions["payments_engine"].dispose()
+
+
+def test_quote_connection_error_is_retryable(settings: Settings, engine: Engine) -> None:
+    def quote_for(cart_id: UUID) -> Quote:
+        raise ConnectionError
+
+    app = create_app(settings, quote_for=quote_for)
+    try:
+        response = post(app)
+        assert response.status_code == 503
+        assert response.headers["Retry-After"] == "1"
+        assert scalar(engine, "SELECT count(*) FROM payments") == 0
+    finally:
+        app.extensions["payments_engine"].dispose()
+
+
+def test_retry_settles_payment_without_overwriting_abandoned_cart(
+    build_app: Callable[[ChargeCard], Flask], engine: Engine, caplog: pytest.LogCaptureFixture
+) -> None:
+    calls: list[UUID] = []
+
+    def charge(token: str, quote: Quote, key: UUID) -> ChargeOutcome:
+        calls.append(key)
+        if len(calls) == 1:
+            raise TimeoutError
+        return charge_card(token, quote, key)
+
+    app = build_app(charge)
+    assert post(app).status_code == 503
+    execute(engine, "UPDATE carts SET status = 'abandoned'")
+
+    assert post(app).status_code == 201
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert scalar(engine, "SELECT status FROM payments") == "succeeded"
+    assert scalar(engine, "SELECT status FROM carts") == "abandoned"
+    alert = next(record for record in caplog.records if record.levelno == logging.CRITICAL)
+    assert alert.__dict__["payment_id"] == str(calls[0])
+    assert alert.__dict__["cart_id"] == str(CART)
+
+
 @pytest.mark.parametrize("same_key", [True, False])
 def test_concurrent_requests_reuse_one_provider_charge_key(
     build_app: Callable[[ChargeCard], Flask], engine: Engine, same_key: bool
 ) -> None:
-    barrier = Barrier(4)
-    provider_barrier = Barrier(4) if same_key else None
+    charging = Event()
+    release = Event()
     calls: list[UUID] = []
 
-    def charge(token: str, quote: Quote, key: UUID) -> str | None:
+    def charge(token: str, quote: Quote, key: UUID) -> ChargeOutcome:
         calls.append(key)
-        if provider_barrier is not None:
-            provider_barrier.wait(timeout=10)
+        charging.set()
+        assert release.wait(timeout=10)
         return charge_card(token, quote, key)
 
     app = build_app(charge)
-
-    def checkout(index: int) -> TestResponse:
-        barrier.wait(timeout=10)
-        return post(app, "shared" if same_key else f"key-{index}")
+    other_worker = build_app(charge)
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        responses = list(pool.map(checkout, range(4)))
-    assert sorted(response.status_code for response in responses) == (
-        [201] * 4 if same_key else [201, 409, 409, 409]
-    )
-    assert len(calls) == (4 if same_key else 1)
-    assert len(set(calls)) == 1
+        first = pool.submit(post, app, "shared")
+        try:
+            assert charging.wait(timeout=5)
+            competing = [
+                pool.submit(post, other_worker, "shared" if same_key else f"key-{index}")
+                for index in range(3)
+            ]
+            for future in competing:
+                response = future.result(timeout=5)
+                assert response.status_code == 409
+                if same_key:
+                    assert "currently in progress" in response.get_json()["detail"]
+            assert len(calls) == 1
+        finally:
+            release.set()
+        original = first.result(timeout=5)
+
+    assert original.status_code == 201
+    assert post(other_worker, "shared").get_json() == original.get_json()
+    assert len(calls) == 1
     assert scalar(engine, "SELECT count(*) FROM payments") == 1
-    if same_key:
-        assert {response.get_json()["id"] for response in responses} == {str(calls[0])}
-        assert {response.get_json()["status"] for response in responses} == {"succeeded"}
 
 
 def test_invalid_provider_reference_leaves_attempt_pending(
     build_app: Callable[[ChargeCard], Flask], engine: Engine
 ) -> None:
-    app = build_app(lambda token, quote, key: " ")
+    app = build_app(lambda token, quote, key: ChargeSucceeded(" "))
     assert post(app).status_code == 503
     assert scalar(engine, "SELECT status FROM payments") == "pending"
 
@@ -165,7 +240,7 @@ def test_database_failure_rolls_back_checkout_and_reuses_provider_key(
 ) -> None:
     provider_keys: list[UUID] = []
 
-    def charge(token: str, quote: Quote, key: UUID) -> str | None:
+    def charge(token: str, quote: Quote, key: UUID) -> ChargeOutcome:
         provider_keys.append(key)
         return charge_card(token, quote, key)
 

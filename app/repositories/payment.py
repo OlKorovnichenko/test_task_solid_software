@@ -13,6 +13,12 @@ class PaymentRepository(SQLAlchemyRepository, BasePaymentRepository):
         query = select(Payment).where(Payment.user_id == user_id, Payment.idempotency_key == key)
         return self._session.scalar(query)
 
+    def has_open_or_paid(self, cart_id: UUID) -> bool:
+        query = select(Payment.id).where(
+            Payment.cart_id == cart_id, Payment.status.in_(("pending", "succeeded"))
+        )
+        return bool(self._session.scalar(select(query.exists())))
+
     def create(
         self,
         *,

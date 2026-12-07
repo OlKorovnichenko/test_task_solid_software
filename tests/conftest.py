@@ -8,6 +8,8 @@ from alembic.config import Config
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.engine import make_url
 
+ROOT = Path(__file__).resolve().parents[1]
+
 
 @pytest.fixture(scope="session")
 def database_url() -> str:
@@ -21,10 +23,15 @@ def database_url() -> str:
 
 
 @pytest.fixture(scope="session")
-def engine(database_url: str) -> Iterator[Engine]:
+def migration_config() -> Config:
+    return Config(str(ROOT / "alembic.ini"))
+
+
+@pytest.fixture(scope="session")
+def engine(database_url: str, migration_config: Config) -> Iterator[Engine]:
     with pytest.MonkeyPatch.context() as variables:
         variables.setenv("DATABASE_URL", database_url)
-        command.upgrade(Config("alembic.ini"), "head")
+        command.upgrade(migration_config, "head")
     engine = create_engine(database_url)
     try:
         yield engine
@@ -38,5 +45,5 @@ def seeded_engine(engine: Engine) -> Engine:
         connection.exec_driver_sql(
             "TRUNCATE payments, cart_items, user_payment_methods, carts, products, users"
         )
-        connection.exec_driver_sql(Path("scripts/seed.sql").read_text())
+        connection.exec_driver_sql((ROOT / "scripts/seed.sql").read_text(encoding="utf-8"))
     return engine

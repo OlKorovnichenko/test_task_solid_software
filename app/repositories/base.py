@@ -1,6 +1,4 @@
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager
 from decimal import Decimal
 from uuid import UUID
 
@@ -9,35 +7,28 @@ from sqlalchemy.orm import Session
 from app.models import Cart, Payment, User
 
 
-class TransactionalRepository(ABC):
-    @abstractmethod
-    def transaction(self) -> AbstractContextManager[None]: ...
-
-
-class SQLAlchemyRepository(TransactionalRepository):
+class SQLAlchemyRepository:
     def __init__(self, session: Session) -> None:
         self._session = session
-
-    @contextmanager
-    def transaction(self) -> Iterator[None]:
-        with self._session.begin():
-            yield
 
 
 class BaseCartRepository(ABC):
     @abstractmethod
-    def find_owned(self, cart_id: UUID, user_id: UUID) -> Cart | None: ...
+    def find_owned(self, cart_id: UUID, user_id: UUID, *, lock: bool = False) -> Cart | None: ...
 
     @abstractmethod
-    def has_items(self, cart_id: UUID) -> bool: ...
+    def has_items(self, cart_id: UUID, *, lock: bool = False) -> bool: ...
 
     @abstractmethod
-    def mark_checked_out(self, cart_id: UUID) -> None: ...
+    def mark_checked_out(self, cart_id: UUID) -> bool: ...
 
 
-class BasePaymentRepository(TransactionalRepository):
+class BasePaymentRepository(ABC):
     @abstractmethod
     def find_by_key(self, user_id: UUID, key: str) -> Payment | None: ...
+
+    @abstractmethod
+    def has_open_or_paid(self, cart_id: UUID) -> bool: ...
 
     @abstractmethod
     def create(

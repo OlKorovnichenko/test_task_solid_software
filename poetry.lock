@@ -1109,21 +1109,6 @@ files = [
 ]
 
 [[package]]
-name = "punq"
-version = "0.9.0"
-description = "An IOC Container for Python 3.10+"
-optional = false
-python-versions = "<4.0,>=3.10"
-groups = ["main"]
-files = [
-    {file = "punq-0.9.0-py3-none-any.whl", hash = "sha256:c8a3cc778776982cab170853c09a8712d98daae77bdd6516740c1360d41dc28c"},
-    {file = "punq-0.9.0.tar.gz", hash = "sha256:85aab7455fac47ce1b099fcb7ea2d8e9f562014672e9d7d46e4cc8e60e19685d"},
-]
-
-[package.dependencies]
-typing-extensions = ">=4.16.0"
-
-[[package]]
 name = "pydantic"
 version = "2.14.4"
 description = "Data validation using Python type hints"
@@ -1700,4 +1685,4 @@ watchdog = ["watchdog (>=2.3)"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<4"
-content-hash = "3ce4e57995165b62710127835bff22b55ea3b5e7c8ee97a9b0fc7b600cf3c88d"
+content-hash = "50a74de763e5502973021ac8c4e04d6a02478b2f50af94cf7a4aacdcdb6ad966"

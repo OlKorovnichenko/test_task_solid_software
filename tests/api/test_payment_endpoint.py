@@ -48,6 +48,15 @@ def test_unknown_cart_and_unsupported_method(app: Flask) -> None:
     assert "POST" in response.headers["Allow"]
 
 
+def test_malformed_cart_path_has_a_json_404(app: Flask) -> None:
+    with authenticated_client(app) as client:
+        response = client.post(
+            "/carts/not-a-uuid/payments", headers={"Idempotency-Key": "checkout"}
+        )
+    assert response.status_code == 404
+    assert isinstance(response.get_json()["detail"], str)
+
+
 @pytest.mark.parametrize(
     "change, description",
     [
@@ -55,6 +64,14 @@ def test_unknown_cart_and_unsupported_method(app: Flask) -> None:
         ("UPDATE carts SET status = 'checked_out'", "The cart is not active."),
         ("DELETE FROM cart_items", "The cart is empty."),
         ("DELETE FROM user_payment_methods", "Exactly one default payment method is required."),
+        (
+            "UPDATE user_payment_methods SET provider_token = ''",
+            "The saved payment method has an invalid provider token.",
+        ),
+        (
+            "UPDATE user_payment_methods SET provider_token = E' \\t'",
+            "The saved payment method has an invalid provider token.",
+        ),
         (
             "UPDATE user_payment_methods SET is_default = false",
             "Exactly one default payment method is required.",

@@ -1,17 +1,24 @@
 import pytest
 from sqlalchemy import inspect
 
-from app.models import Cart, CartItem, Payment, PaymentMethod, TimestampedModel, User
+from app.models import Base, Cart, CartItem, Payment, PaymentMethod, Product, User
 
 
 @pytest.mark.parametrize(
     "model, tracks_updates",
-    [(Cart, True), (Payment, True), (User, True), (CartItem, False), (PaymentMethod, False)],
+    [
+        (Cart, True),
+        (Payment, True),
+        (User, True),
+        (Product, True),
+        (CartItem, False),
+        (PaymentMethod, False),
+    ],
 )
 def test_every_model_uses_the_same_base_with_its_existing_timestamp_columns(
-    model: type[TimestampedModel], tracks_updates: bool
+    model: type[Base], tracks_updates: bool
 ) -> None:
-    assert model.__bases__ == (TimestampedModel,)
+    assert model.metadata is Base.metadata
 
     columns = inspect(model).columns
     created_at = columns["created_at"]
