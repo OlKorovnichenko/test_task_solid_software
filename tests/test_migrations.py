@@ -17,7 +17,7 @@ def test_payment_constraint_upgrade_preserves_existing_attempt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("DATABASE_URL", database_url)
-    command.downgrade(migration_config, "-1")
+    command.downgrade(migration_config, "002")
     try:
         assert scalar(seeded_engine, "SELECT version_num FROM alembic_version") == "002"
         execute(
@@ -32,7 +32,7 @@ def test_payment_constraint_upgrade_preserves_existing_attempt(
         )
     finally:
         command.upgrade(migration_config, "head")
-    assert scalar(seeded_engine, "SELECT version_num FROM alembic_version") == "003"
+    assert scalar(seeded_engine, "SELECT version_num FROM alembic_version") == "004"
     assert scalar(seeded_engine, "SELECT failure_code FROM payments") == "unknown_failure"
     command.check(migration_config)
 
@@ -48,6 +48,7 @@ def test_offline_migration_without_database_url(
 
     assert "CREATE TABLE payments" in output.getvalue()
     assert "amount < 10000000000" in output.getvalue()
+    assert "provider_reference ~ '[^[:space:]]'" in output.getvalue()
 
 
 def test_seed_can_be_reapplied_to_cart_items_with_legacy_ids(seeded_engine: Engine) -> None:

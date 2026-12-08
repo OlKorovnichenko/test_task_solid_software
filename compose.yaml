@@ -15,8 +15,8 @@ services:
       timeout: 3s
       retries: 20
   migrate:
+    build: .
     image: solidsoft-payments:local
-    pull_policy: never
     environment:
       DATABASE_URL: postgresql+psycopg://payments:payments@db:5432/payments
     command: ["alembic", "upgrade", "head"]

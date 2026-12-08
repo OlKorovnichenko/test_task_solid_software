@@ -29,7 +29,7 @@ class Payment(CreatedAtMixin, UpdatedAtMixin, Base):
         CheckConstraint(
             """
             (status = 'pending' AND provider_reference IS NULL AND failure_code IS NULL) OR
-            (status = 'succeeded' AND length(trim(provider_reference)) > 0
+            (status = 'succeeded' AND provider_reference ~ '[^[:space:]]'
                 AND provider_reference IS NOT NULL AND failure_code IS NULL) OR
             (status = 'failed' AND provider_reference IS NULL AND failure_code IS NOT NULL
                 AND failure_code ~ '[^[:space:]]')

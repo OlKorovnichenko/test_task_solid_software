@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -15,6 +16,8 @@ from app.repositories.user import UserRepository
 from app.services.cart_total import Quote
 from app.services.payment_provider import ChargeCard
 from app.services.payment_service import PaymentService
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -63,7 +66,12 @@ def get_payment_service() -> Iterator[PaymentService]:
                             connection.commit()
                         except SQLAlchemyError:
                             connection.invalidate()
-                            raise
+                            logger.warning(
+                                "Could not release advisory lock explicitly. "
+                                "Connection invalidated. payment_id=%s",
+                                payment_id,
+                                exc_info=True,
+                            )
 
         yield PaymentService(
             PaymentRepository(session),

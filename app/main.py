@@ -85,7 +85,7 @@ def create_app(
 
     @app.errorhandler(Exception)
     def unexpected_error(error: Exception) -> tuple[Response, int]:
-        logger.error("Unexpected application error type=%s", type(error).__name__)
+        logger.exception("Unexpected application error type=%s", type(error).__name__)
         return jsonify(detail="Internal Server Error"), 500
 
     @app.after_request

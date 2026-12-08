@@ -1,13 +1,14 @@
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from sqlalchemy import text
+from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 
+from app.models import PaymentMethod
 from app.repositories.cart import CartRepository
 from app.repositories.payment_method import PaymentMethodRepository
 from app.repositories.user import UserRepository
-from tests.helpers import ALICE, BOB, CART, METHOD
+from tests.helpers import ALICE, BOB, CART, METHOD, execute
 
 
 def test_users_are_looked_up_by_id(session: Session) -> None:
@@ -83,3 +84,22 @@ def test_returned_defaults_are_limited_to_detect_ambiguity(session: Session) -> 
         )
 
     assert len(repository.find_default_ids(ALICE)) == 2
+
+
+def test_repositories_refresh_user_and_payment_token(session: Session, engine: Engine) -> None:
+    users = UserRepository(session)
+    methods = PaymentMethodRepository(session)
+    with session.begin():
+        user = users.get(ALICE)
+        method = session.get_one(PaymentMethod, METHOD)
+        assert user is not None
+
+    execute(engine, "UPDATE users SET name = 'Updated Alice' WHERE name = 'Alice'")
+    execute(engine, "UPDATE user_payment_methods SET provider_token = 'replacement'")
+
+    with session.begin():
+        assert user.name == "Alice"
+        assert method.provider_token == "tok_test_alice_visa"
+        assert users.get(ALICE) is user
+        assert user.name == "Updated Alice"
+        assert methods.get_token(METHOD) == "replacement"

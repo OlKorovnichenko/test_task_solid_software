@@ -14,4 +14,5 @@ class PaymentMethodRepository(SQLAlchemyRepository, BasePaymentMethodRepository)
         return list(self._session.scalars(query.limit(2)))
 
     def get_token(self, method_id: UUID) -> str:
-        return self._session.get_one(PaymentMethod, method_id).provider_token
+        method = self._session.get_one(PaymentMethod, method_id, populate_existing=True)
+        return method.provider_token

@@ -135,6 +135,7 @@ def test_only_pending_attempt_allows_outcome_update(
         ("pending", "unexpected-ref", None),
         ("succeeded", None, None),
         ("succeeded", "", None),
+        ("succeeded", " \t\n", None),
         ("failed", None, None),
         ("failed", None, ""),
         ("failed", None, " \t\n"),

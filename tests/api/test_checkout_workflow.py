@@ -7,7 +7,8 @@ from uuid import UUID
 
 import pytest
 from flask import Flask
-from sqlalchemy import Engine
+from sqlalchemy import Connection, Engine, event
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import Settings
 from app.main import create_app
@@ -235,8 +236,39 @@ def test_invalid_provider_reference_leaves_attempt_pending(
     assert scalar(engine, "SELECT status FROM payments") == "pending"
 
 
+@pytest.mark.parametrize(
+    ("token", "expected_status"), [("tok_test_alice_visa", 201), ("tok_test_unavailable", 503)]
+)
+def test_unlock_failure_preserves_checkout_response(
+    app: Flask, engine: Engine, caplog: pytest.LogCaptureFixture, token: str, expected_status: int
+) -> None:
+    with engine.begin() as connection:
+        connection.exec_driver_sql("UPDATE user_payment_methods SET provider_token = %s", (token,))
+
+    def fail_unlock(
+        _connection: Connection, _cursor: object, statement: str, *args: object
+    ) -> None:
+        if "pg_advisory_unlock" in statement:
+            raise SQLAlchemyError("simulated advisory unlock failure")
+
+    app_engine = app.extensions["payments_engine"]
+    event.listen(app_engine, "before_cursor_execute", fail_unlock)
+    try:
+        response = post(app)
+    finally:
+        event.remove(app_engine, "before_cursor_execute", fail_unlock)
+
+    assert response.status_code == expected_status
+    payment_id = scalar(engine, "SELECT id FROM payments")
+    assert f"Connection invalidated. payment_id={payment_id}" in caplog.text
+    if expected_status == 503:
+        assert response.headers["Retry-After"] == "1"
+        execute(engine, "UPDATE user_payment_methods SET provider_token = 'tok_test_alice_visa'")
+    assert post(app).get_json()["id"] == str(payment_id)
+
+
 def test_database_failure_rolls_back_checkout_and_reuses_provider_key(
-    build_app: Callable[[ChargeCard], Flask], engine: Engine
+    build_app: Callable[[ChargeCard], Flask], engine: Engine, caplog: pytest.LogCaptureFixture
 ) -> None:
     provider_keys: list[UUID] = []
 
@@ -253,6 +285,7 @@ def test_database_failure_rolls_back_checkout_and_reuses_provider_key(
         response = post(app)
         assert response.status_code == 500
         assert response.get_json() == {"detail": "Internal Server Error"}
+        assert any(record.name == "app.main" and record.exc_info for record in caplog.records)
         assert scalar(engine, "SELECT status FROM carts") == "active"
         assert scalar(engine, "SELECT status FROM payments") == "pending"
         assert scalar(engine, "SELECT provider_reference FROM payments") is None
